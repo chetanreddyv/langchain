@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from langchain.agents.factory import create_agent
 from langchain.agents.middleware.todo import (
     WRITE_TODOS_SYSTEM_PROMPT,
     WRITE_TODOS_TOOL_DESCRIPTION,
     PlanningState,
+    Todo,
     TodoListMiddleware,
     write_todos,
 )
@@ -130,7 +132,7 @@ def test_appends_to_existing_system_prompt() -> None:
     ("original_prompt", "expected_prompt_prefix"),
     [
         ("Original prompt", "Original prompt\n\n## `write_todos`"),
-        (None, "## `write_todos`"),
+        (None, "\n\n## `write_todos`"),
     ],
 )
 def test_todo_middleware_on_model_call(
@@ -188,7 +190,7 @@ def test_custom_system_prompt() -> None:
 
     # Should use custom prompt in the modified request passed to handler
     assert captured_request is not None
-    assert captured_request.system_prompt == custom_prompt
+    assert captured_request.system_prompt == f"\n\n{custom_prompt}"
     # Original request should be unchanged
     assert request.system_prompt is None
 
@@ -285,7 +287,7 @@ def test_todo_middleware_custom_system_prompt_and_tool_description() -> None:
     middleware.wrap_model_call(request, mock_handler)
     # Check that the modified request passed to handler has the expected prompt
     assert captured_request is not None
-    assert captured_request.system_prompt == custom_system_prompt
+    assert captured_request.system_prompt == f"\n\n{custom_system_prompt}"
     # Original request should be unchanged
     assert request.system_prompt is None
 
@@ -293,6 +295,82 @@ def test_todo_middleware_custom_system_prompt_and_tool_description() -> None:
     assert len(middleware.tools) == 1
     tool = middleware.tools[0]
     assert tool.description == custom_tool_description
+
+
+def test_inject_current_todos_in_system_prompt() -> None:
+    """State todos are re-injected into system prompt when inject_current_todos=True."""
+    middleware = TodoListMiddleware(inject_current_todos=True)
+
+    todos: list[Todo] = [
+        {"content": "Write tests", "status": "completed"},
+        {"content": "Open PR", "status": "in_progress"},
+        {"content": "Celebrate", "status": "pending"},
+    ]
+
+    mock_request = MagicMock()
+    mock_request.system_message = SystemMessage(
+        content=[{"type": "text", "text": "Base system prompt."}]
+    )
+    mock_request.state = {"todos": todos, "messages": []}
+
+    def handler(_: Any) -> MagicMock:
+        return MagicMock()
+
+    mock_request.override.side_effect = lambda system_message: MagicMock(
+        system_message=system_message
+    )
+
+    middleware.wrap_model_call(mock_request, handler)
+
+    final_system = mock_request.override.call_args.kwargs["system_message"]
+    content_texts = [
+        block["text"]
+        for block in final_system.content
+        if isinstance(block, dict) and "text" in block
+    ]
+    combined = "\n".join(content_texts)
+
+    assert "<current_todos>" in combined
+    assert "[x] Write tests" in combined
+    assert "[~] Open PR" in combined
+    assert "[ ] Celebrate" in combined
+
+
+def test_no_inject_when_todos_empty() -> None:
+    """No `<current_todos>` block injected when state has no todos."""
+    middleware = TodoListMiddleware(inject_current_todos=True)
+
+    mock_request = MagicMock()
+    mock_request.system_message = SystemMessage(content=[{"type": "text", "text": "Base."}])
+    mock_request.state = {"todos": [], "messages": []}
+    mock_request.override.side_effect = lambda system_message: MagicMock(
+        system_message=system_message
+    )
+
+    middleware.wrap_model_call(mock_request, lambda _: MagicMock())
+
+    final_system = mock_request.override.call_args.kwargs["system_message"]
+    content_texts = [b["text"] for b in final_system.content if isinstance(b, dict)]
+    assert not any("<current_todos>" in t for t in content_texts)
+
+
+def test_inject_disabled_by_flag() -> None:
+    """No injection when inject_current_todos=False even with todos present."""
+    middleware = TodoListMiddleware(inject_current_todos=False)
+    todos: list[Todo] = [{"content": "Do something", "status": "in_progress"}]
+
+    mock_request = MagicMock()
+    mock_request.system_message = SystemMessage(content=[{"type": "text", "text": "Base."}])
+    mock_request.state = {"todos": todos, "messages": []}
+    mock_request.override.side_effect = lambda system_message: MagicMock(
+        system_message=system_message
+    )
+
+    middleware.wrap_model_call(mock_request, lambda _: MagicMock())
+
+    final_system = mock_request.override.call_args.kwargs["system_message"]
+    content_texts = [b["text"] for b in final_system.content if isinstance(b, dict)]
+    assert not any("<current_todos>" in t for t in content_texts)
 
 
 @pytest.mark.parametrize(
@@ -508,7 +586,7 @@ async def test_custom_system_prompt_async() -> None:
 
     # Should use custom prompt in the modified request passed to handler
     assert captured_request is not None
-    assert captured_request.system_prompt == custom_prompt
+    assert captured_request.system_prompt == f"\n\n{custom_prompt}"
 
 
 def test_parallel_write_todos_calls_rejected() -> None:

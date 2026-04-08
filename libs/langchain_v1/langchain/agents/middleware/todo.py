@@ -124,6 +124,24 @@ Writing todos takes time and tokens, use it when it is helpful for managing comp
 - Don't be afraid to revise the To-Do list as you go. New information may reveal new tasks that need to be done, or old tasks that are irrelevant."""  # noqa: E501
 
 
+def _render_todos_block(todos: list[Todo]) -> str:
+    """Render the current todo list as a `<current_todos>` system block.
+
+    Args:
+        todos: Current list of todo items from agent state.
+
+    Returns:
+        Formatted block for injection into the system prompt.
+    """
+    status_marker = {
+        "pending": "[ ]",
+        "in_progress": "[~]",
+        "completed": "[x]",
+    }
+    lines = [f"{status_marker[t['status']]} {t['content']}" for t in todos]
+    return "<current_todos>\n" + "\n".join(lines) + "\n</current_todos>"
+
+
 @tool(description=WRITE_TODOS_TOOL_DESCRIPTION)
 def write_todos(
     todos: list[Todo], tool_call_id: Annotated[str, InjectedToolCallId]
@@ -193,6 +211,7 @@ class TodoListMiddleware(AgentMiddleware[PlanningState[ResponseT], ContextT, Res
         *,
         system_prompt: str = WRITE_TODOS_SYSTEM_PROMPT,
         tool_description: str = WRITE_TODOS_TOOL_DESCRIPTION,
+        inject_current_todos: bool = True,
     ) -> None:
         """Initialize the `TodoListMiddleware` with optional custom prompts.
 
@@ -200,10 +219,17 @@ class TodoListMiddleware(AgentMiddleware[PlanningState[ResponseT], ContextT, Res
             system_prompt: Custom system prompt to guide the agent on using the todo
                 tool.
             tool_description: Custom description for the `write_todos` tool.
+            inject_current_todos: When `True` (default), the current todo list is
+                re-injected into the system prompt on every model call as a
+                `<current_todos>` block. This ensures the agent retains full plan
+                visibility even after `SummarizationMiddleware` has compacted message
+                history. Set to `False` to disable injection and rely solely on
+                message history.
         """
         super().__init__()
         self.system_prompt = system_prompt
         self.tool_description = tool_description
+        self.inject_current_todos = inject_current_todos
 
         self.tools = [
             StructuredTool.from_function(
@@ -216,30 +242,36 @@ class TodoListMiddleware(AgentMiddleware[PlanningState[ResponseT], ContextT, Res
             )
         ]
 
+    def _build_system_content(
+        self, request: ModelRequest[ContextT]
+    ) -> list[str | dict[str, str]]:
+        """Build system message content blocks with todo state injected.
+
+        Args:
+            request: The current model request, used to read `state["todos"]`.
+
+        Returns:
+            List of content blocks for the new `SystemMessage`.
+        """
+        base = list(request.system_message.content_blocks) if request.system_message else []
+        content: list[str | dict[str, str]] = [
+            *base,
+            {"type": "text", "text": f"\n\n{self.system_prompt}"},
+        ]
+        if self.inject_current_todos:
+            todos = cast("list[Todo]", request.state.get("todos", []))
+            if todos:
+                content.append({"type": "text", "text": _render_todos_block(todos)})
+        return content
+
     def wrap_model_call(
         self,
         request: ModelRequest[ContextT],
         handler: Callable[[ModelRequest[ContextT]], ModelResponse[ResponseT]],
     ) -> ModelResponse[ResponseT] | AIMessage:
-        """Update the system message to include the todo system prompt.
-
-        Args:
-            request: Model request to execute (includes state and runtime).
-            handler: Async callback that executes the model request and returns
-                `ModelResponse`.
-
-        Returns:
-            The model call result.
-        """
-        if request.system_message is not None:
-            new_system_content = [
-                *request.system_message.content_blocks,
-                {"type": "text", "text": f"\n\n{self.system_prompt}"},
-            ]
-        else:
-            new_system_content = [{"type": "text", "text": self.system_prompt}]
+        """Update the system message to include the todo system prompt and current state."""
         new_system_message = SystemMessage(
-            content=cast("list[str | dict[str, str]]", new_system_content)
+            content=cast("list[str | dict[str, str]]", self._build_system_content(request))
         )
         return handler(request.override(system_message=new_system_message))
 
@@ -248,25 +280,9 @@ class TodoListMiddleware(AgentMiddleware[PlanningState[ResponseT], ContextT, Res
         request: ModelRequest[ContextT],
         handler: Callable[[ModelRequest[ContextT]], Awaitable[ModelResponse[ResponseT]]],
     ) -> ModelResponse[ResponseT] | AIMessage:
-        """Update the system message to include the todo system prompt.
-
-        Args:
-            request: Model request to execute (includes state and runtime).
-            handler: Async callback that executes the model request and returns
-                `ModelResponse`.
-
-        Returns:
-            The model call result.
-        """
-        if request.system_message is not None:
-            new_system_content = [
-                *request.system_message.content_blocks,
-                {"type": "text", "text": f"\n\n{self.system_prompt}"},
-            ]
-        else:
-            new_system_content = [{"type": "text", "text": self.system_prompt}]
+        """Update the system message to include the todo system prompt and current state."""
         new_system_message = SystemMessage(
-            content=cast("list[str | dict[str, str]]", new_system_content)
+            content=cast("list[str | dict[str, str]]", self._build_system_content(request))
         )
         return await handler(request.override(system_message=new_system_message))
 
